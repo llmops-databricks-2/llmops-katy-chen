@@ -24,6 +24,8 @@ resources:
             value: ${bundle.target}
           - name: GENIE_SPACE_ID
             value: ${resources.genie_spaces.recipe-curator-space.id}
+          - name: GIT_SHA
+            value: ${var.git_sha}
           - name: MLFLOW_TRACKING_URI
             value: databricks
 

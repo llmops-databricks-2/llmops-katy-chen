@@ -31,7 +31,7 @@ targets:
       trigger_pause_status: PAUSED                          # dev jobs by default are paused
       pipelines_development: true
 
-  # Acceptance: deployed on every merge to main.
+  # Acceptance: deployed by the cd workflow (manual for now), before prd.
   acc:
     variables:
       catalog: llmops_acc
@@ -42,7 +42,7 @@ targets:
       trigger_pause_status: PAUSED                          # acc jobs by default are paused
       pipelines_development: true
 
-  # Production: deployed after acceptance, once you approve it.
+  # Production: deployed by the cd workflow after acc succeeds and the prd environment is approved.
   prd:
     variables:
       catalog: llmops_prd

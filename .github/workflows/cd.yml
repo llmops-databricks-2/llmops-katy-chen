@@ -1,0 +1,32 @@
+# Releases the same commit to acceptance, then to production once acc has succeeded and a
+# reviewer has approved the prd environment (Settings > Environments > prd > Required reviewers).
+#
+# Manual-only while testing: run it from the Actions tab (Run workflow). To deploy on every merge
+# to main later, uncomment the push trigger below; do that deliberately.
+name: cd
+
+on:
+  workflow_dispatch:
+  # push:
+  #   branches: [main]
+
+permissions:
+  contents: read
+  id-token: write # granted to the called workflow, which narrows it per job
+
+# One release at a time; a second run waits rather than cancelling one mid-deploy.
+concurrency:
+  group: databricks-release
+  cancel-in-progress: false
+
+jobs:
+  acc:
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      target: acc
+
+  prd:
+    needs: acc
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      target: prd
