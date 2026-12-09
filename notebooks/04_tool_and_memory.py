@@ -45,6 +45,7 @@ from pyspark.sql import SparkSession
 from recipe_curator.config import get_env, load_config
 from recipe_curator.mcp import ToolInfo, create_mcp_tools
 from recipe_curator.memory import LakebaseMemory
+from recipe_curator.uc_functions import cooking_time_ddl, parse_duration_ddl
 from recipe_curator.vector_search import LakebasePgVectorManager
 
 # Databricks notebooks already run an event loop; this lets asyncio.run() work inside it
@@ -199,21 +200,9 @@ logger.info(search_recipes("apple dessert with cinnamon", num_results=3))
 
 parse_fn = f"{CATALOG}.{SCHEMA}.parse_duration_minutes"
 
-spark.sql(f"""
-CREATE OR REPLACE FUNCTION {parse_fn}(
-    duration STRING COMMENT 'Duration text such as "45 mins", "1 hrs 15 mins" or "2 days 3 hrs"'
-)
-RETURNS INT
-COMMENT 'Convert a recipe duration string (days, hrs, mins) to a total number of minutes. Returns NULL if the text has no recognizable duration.'
-RETURN
-    CASE
-        WHEN duration IS NULL OR NOT duration RLIKE '[0-9]+ *(day|hr|hour|min)' THEN NULL
-        ELSE
-              coalesce(try_cast(regexp_extract(duration, '([0-9]+) *days?', 1) AS INT), 0) * 1440
-            + coalesce(try_cast(regexp_extract(duration, '([0-9]+) *(hrs?|hours?)', 1) AS INT), 0) * 60
-            + coalesce(try_cast(regexp_extract(duration, '([0-9]+) *(mins?|minutes?)', 1) AS INT), 0)
-    END
-""")
+# The DDL lives in recipe_curator.uc_functions so the genie-prereqs job creates the same function
+# before the Genie space is deployed.
+spark.sql(parse_duration_ddl(CATALOG, SCHEMA))
 logger.info(f"Created: {parse_fn}")
 
 display(
@@ -236,49 +225,7 @@ display(
 
 cooking_time_fn = f"{CATALOG}.{SCHEMA}.get_recipe_cooking_time"
 
-spark.sql(f"""
-CREATE OR REPLACE FUNCTION {cooking_time_fn}(
-    recipe_query STRING COMMENT 'Recipe name or part of it, e.g. "apple pie". Case-insensitive.'
-)
-RETURNS TABLE (
-    recipe_name     STRING,
-    prep_minutes    INT,
-    cook_minutes    INT,
-    other_minutes   INT,
-    total_minutes   INT,
-    total_time_text STRING,
-    rating          DOUBLE
-)
-COMMENT 'Get the preparation, cooking, additional and total time in minutes for recipes whose name contains recipe_query. Returns up to 5 best-rated matches. Use it to answer how long a recipe takes.'
-RETURN
-    WITH matches AS (
-        SELECT DISTINCT
-            recipe_name,
-            {parse_fn}(prep_time)  AS prep_minutes,
-            {parse_fn}(cook_time)  AS cook_minutes,
-            {parse_fn}(total_time) AS parsed_total,
-            total_time,
-            rating
-        FROM {RECIPES_TABLE}
-        WHERE row_id IS NOT NULL
-          AND recipe_name ILIKE concat('%', recipe_query, '%')
-    )
-    SELECT
-        recipe_name,
-        prep_minutes,
-        cook_minutes,
-        -- greatest() ignores NULLs, so guard explicitly: unknown total -> unknown other time
-        CASE
-            WHEN parsed_total IS NOT NULL
-            THEN greatest(parsed_total - coalesce(prep_minutes, 0) - coalesce(cook_minutes, 0), 0)
-        END AS other_minutes,
-        coalesce(parsed_total, prep_minutes + cook_minutes) AS total_minutes,
-        total_time AS total_time_text,
-        rating
-    FROM matches
-    ORDER BY rating DESC NULLS LAST, recipe_name
-    LIMIT 5
-""")
+spark.sql(cooking_time_ddl(CATALOG, SCHEMA))
 logger.info(f"Created: {cooking_time_fn}")
 
 display(spark.sql(f"SELECT * FROM {cooking_time_fn}('apple pie')"))

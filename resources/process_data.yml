@@ -1,3 +1,5 @@
+# Ingests the recipes and creates the UC functions: everything the Genie space reads.
+# Besides its daily schedule, the bundle runs it during deployment (genie_prereqs.job_run.yml).
 resources:
   jobs:
     data-pipeline:
@@ -21,5 +23,14 @@ resources:
           environment_key: default
           notebook_task:
             notebook_path: ../notebooks/01_ingest_recipie_data.py
+            base_parameters:
+              env: "${bundle.target}"
+
+        - task_key: genie_prereqs
+          depends_on:
+            - task_key: ingest_recipie_data
+          environment_key: default
+          notebook_task:
+            notebook_path: ../notebooks/07_genie_prereqs.py
             base_parameters:
               env: "${bundle.target}"

@@ -1,0 +1,84 @@
+# The recipe agent as a Databricks App, plus the jobs that grant its permissions and verify it.
+#
+#   databricks bundle deploy -t dev            # data-pipeline run -> Genie space -> App -> grants run
+#   databricks bundle run recipe-agent -t dev  # upload the source, start the App
+#   databricks bundle run agent-app-verify -t dev
+#
+# The App serves the bundle root, so the uploaded source holds pyproject.toml and uv.lock and the
+# App installs exactly the locked dependencies. Keep both out of .gitignore and sync excludes.
+resources:
+  apps:
+    recipe-agent:
+      # Apps names: lowercase, digits and hyphens, at most 30 characters (26 here for acc and prd).
+      name: recipe-agent-katy-chen-${bundle.target}
+      description: Recipe Curator agent (MLflow Responses API at /responses)
+      source_code_path: ..
+      budget_policy_id: "${var.usage_policy_id}"
+      config:
+        # --no-dev: the dev group holds databricks-connect, which the App does not need.
+        command: ["uv", "run", "--no-dev", "start-server"]
+        env:
+          # The target and the Genie space this target deployed: the App reads its catalog,
+          # schema and experiment from project_config.yml under RECIPE_CURATOR_ENV.
+          - name: RECIPE_CURATOR_ENV
+            value: ${bundle.target}
+          - name: GENIE_SPACE_ID
+            value: ${resources.genie_spaces.recipe-curator-space.id}
+          - name: MLFLOW_TRACKING_URI
+            value: databricks
+
+  jobs:
+    # Grants for the App SPN (the two credential secrets) and the runtime SPN (traces, Genie).
+    agent-app-grants:
+      name: agent-app-grants-katy-chen-${bundle.target}
+      budget_policy_id: "${var.usage_policy_id}"
+      parameters:
+        - name: env
+          default: ${bundle.target}
+        - name: app_name
+          default: ${resources.apps.recipe-agent.name}
+        - name: genie_space_id
+          default: ${resources.genie_spaces.recipe-curator-space.id}
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"
+            dependencies:
+              - ../dist/*.whl
+      tasks:
+        - task_key: grant_app_permissions
+          environment_key: default
+          notebook_task:
+            notebook_path: ../notebooks/08_app_grants.py
+
+    # Checks that the running App uses this target's environment and Genie space, then calls it.
+    agent-app-verify:
+      name: agent-app-verify-katy-chen-${bundle.target}
+      budget_policy_id: "${var.usage_policy_id}"
+      parameters:
+        - name: env
+          default: ${bundle.target}
+        - name: app_name
+          default: ${resources.apps.recipe-agent.name}
+        - name: genie_space_id
+          default: ${resources.genie_spaces.recipe-curator-space.id}
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"
+            dependencies:
+              - ../dist/*.whl
+      tasks:
+        - task_key: verify_agent_app
+          environment_key: default
+          notebook_task:
+            notebook_path: ../notebooks/09_verify_agent_app.py
+
+  job_runs:
+    # Grant on every deploy, after the App (and so its SPN) and the Genie space exist. The grants
+    # are idempotent; re-running also covers trace tables MLflow created since the last deploy.
+    agent_app_grants:
+      job_id: ${resources.jobs.agent-app-grants.id}
+      lifecycle:
+        triggers:
+          - on_bundle_deploy: true

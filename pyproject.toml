@@ -23,8 +23,14 @@ dependencies = [
     "databricks-agents==1.12.0",
     "psycopg==3.3.2",
     "psycopg-pool==3.3.0",
-    "psycopg[binary]==3.3.2"
+    "psycopg[binary]==3.3.2",
+    "fastapi==0.166.0",
+    "uvicorn==0.56.0"
 ]
+
+# The Databricks App runs `uv run --no-dev start-server` from the uploaded source (resources/agent_app.yml).
+[project.scripts]
+start-server = "recipe_curator.app:main"
 
 [project.optional-dependencies]
 dev = ["pre-commit>=4.1.0, <5"]

@@ -1,0 +1,14 @@
+# Runs the data-pipeline job as part of `bundle deploy`. The deployment waits for the run and
+# fails if it does not succeed, so recipes_input and parse_duration_minutes exist before the
+# Genie space is created: genie_space.yml references this run's result, which makes the space
+# depend on it. The run re-fires when its configuration or one of the files below changes, and
+# when the previous run did not succeed.
+resources:
+  job_runs:
+    genie_prereqs:
+      job_id: ${resources.jobs.data-pipeline.id}
+      lifecycle:
+        triggers:
+          - on_file_change: ../notebooks/01_ingest_recipie_data.py
+          - on_file_change: ../notebooks/07_genie_prereqs.py
+          - on_file_change: ../src/recipe_curator/uc_functions.py
