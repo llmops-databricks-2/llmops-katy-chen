@@ -99,11 +99,11 @@ def setup_http_metrics(app: Any) -> bool:  # noqa: ANN401 - a FastAPI/Starlette 
     exporter = OTLPMetricExporter(preferred_temporality={SdkHistogram: AggregationTemporality.DELTA})
     reader = PeriodicExportingMetricReader(exporter, export_interval_millis=EXPORT_INTERVAL_MS)
     # Resource.create() picks up OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES (app.name, ...).
-    provider = MeterProvider(resource=Resource.create(), metric_readers=[reader])
+    # shutdown_on_exit flushes the last interval at interpreter exit (a killed process loses it).
+    # Not a FastAPI shutdown handler: Starlette 1.x removed add_event_handler / on_event.
+    provider = MeterProvider(resource=Resource.create(), metric_readers=[reader], shutdown_on_exit=True)
     duration = create_duration_histogram(provider.get_meter("recipe_curator.http"))
 
     app.add_middleware(HttpMetricsMiddleware, duration=duration)
-    # Flush the last interval on a graceful stop; a killed process loses it.
-    app.add_event_handler("shutdown", provider.shutdown)
     logger.info(f"HTTP metrics: exporting {METRIC_NAME} every {EXPORT_INTERVAL_MS // 1000}s")
     return True

@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recipe Curator agent: technical design</title>
+<style>
+  :root { --ink: #1f2937; --quiet: #6b7280; --rule: #e5e7eb; --tint: #f3f4f6; --accent: #2563eb; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: var(--ink);
+         line-height: 1.55; max-width: 880px; margin: 40px auto; padding: 0 24px; }
+  h1 { font-size: 2em; margin-bottom: 4px; }
+  h2 { margin-top: 2.2em; padding-bottom: 4px; border-bottom: 1px solid var(--rule); }
+  h3 { margin-top: 1.6em; }
+  .byline { color: var(--quiet); margin-top: 0; }
+  nav { background: var(--tint); border-radius: 8px; padding: 12px 20px; margin: 24px 0; }
+  nav ol { margin: 0; padding-left: 20px; columns: 2; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 0.93em; }
+  th, td { border: 1px solid var(--rule); padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--tint); }
+  code { font-family: Consolas, "SFMono-Regular", Menlo, monospace; font-size: 0.9em;
+         background: var(--tint); padding: 1px 4px; border-radius: 4px; }
+  pre { background: var(--tint); padding: 12px 16px; border-radius: 8px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  figure { margin: 24px 0; }
+  figure svg { width: 100%; height: auto; }
+  figcaption { color: var(--quiet); font-size: 0.9em; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>Recipe Curator agent: technical design</h1>
+<p class="byline">Katy Chen · 2026-12-16</p>
+
+<nav>
+<ol>
+  <li><a href="#overview">Overview</a></li>
+  <li><a href="#architecture">Architecture</a></li>
+  <li><a href="#agent-design">Agent design</a></li>
+  <li><a href="#tracing">Tracing</a></li>
+  <li><a href="#evaluation">Evaluation</a></li>
+  <li><a href="#deployment">Deployment</a></li>
+  <li><a href="#cicd">CI/CD</a></li>
+  <li><a href="#monitoring">Monitoring</a></li>
+  <li><a href="#configuration-and-security">Configuration and security</a></li>
+</ol>
+</nav>
+
+<h2 id="overview">Overview</h2>
+<p>Recipe Curator is a tool-calling chat agent that helps supermarket customers find recipes from a curated collection. It is deployed as a Databricks App in three environments: dev, acc and prd. It answers from the Kaggle dataset <em>Better Recipes for a Better Life</em> (about 1,090 recipe rows, 964 distinct recipes). When nothing matches, it must say so rather than invent a recipe.</p>
+<p>The system has six parts, each covered below:</p>
+<table>
+<thead><tr><th>Part</th><th>What it does</th><th>Where it lives</th></tr></thead>
+<tbody>
+<tr><td>Data pipeline</td><td>Ingests recipes, chunks and embeds them, syncs them to Lakebase for search</td><td><code>notebooks/01</code>–<code>03</code>, <code>07</code>; <code>resources/process_data.yml</code></td></tr>
+<tr><td>Agent</td><td>MLflow <code>ResponsesAgent</code> with an LLM ↔ tool loop and session memory</td><td><code>src/recipe_curator/agent.py</code></td></tr>
+<tr><td>Serving</td><td>FastAPI <code>AgentServer</code> in a Databricks App, Responses API at <code>/responses</code></td><td><code>src/recipe_curator/app.py</code>; <code>resources/agent_app.yml</code></td></tr>
+<tr><td>Evaluation</td><td>Offline eval set with code scorers and an LLM judge</td><td><code>eval_cases.py</code>, <code>evaluation.py</code>; <code>notebooks/06_evaluation.py</code></td></tr>
+<tr><td>CI/CD</td><td>GitHub Actions: lint and test on every PR; bundle deploy to acc then prd</td><td><code>.github/workflows/</code></td></tr>
+<tr><td>Monitoring</td><td>Trace scoring, a live SQL view, a Lakeview dashboard and App telemetry</td><td><code>monitoring.py</code>; <code>resources/monitoring.yml</code>; <code>notebooks/10</code>–<code>13</code></td></tr>
+</tbody>
+</table>
+<p>Everything is packaged as one Python wheel (<code>recipe-curator</code>, version 0.0.1, Python 3.12) and deployed with one Databricks Asset Bundle (<code>databricks.yml</code>).</p>
+
+<h2 id="architecture">Architecture</h2>
+<figure>
+<svg viewBox="0 0 760 600" role="img" aria-label="One App runs the agent; Lakebase and Unity Catalog hold its data" font-size="13" font-family="-apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arch-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9ca3af"/></marker>
+  </defs>
+  <text x="24" y="28" font-size="15" font-weight="600" fill="#1f2937">One App runs the agent; Lakebase and Unity Catalog hold its data</text>
+  <!-- zones -->
+  <g fill="#f3f4f6" stroke="#9ca3af" stroke-width="1">
+    <rect x="184" y="48" width="360" height="104" rx="8"/>
+    <rect x="24" y="316" width="336" height="104" rx="8"/>
+    <rect x="376" y="316" width="360" height="104" rx="8"/>
+    <rect x="24" y="472" width="712" height="104" rx="8"/>
+  </g>
+  <g font-weight="600" fill="#1f2937">
+    <text x="200" y="70">Databricks App</text>
+    <text x="40" y="338">Lakebase</text>
+    <text x="720" y="338" text-anchor="end">Unity Catalog</text>
+    <text x="40" y="494">Observability</text>
+  </g>
+  <!-- connectors -->
+  <g fill="none" stroke="#9ca3af" stroke-width="1.25">
+    <path d="M152 108H200" marker-end="url(#arch-arrow)"/>
+    <path d="M352 108H376" marker-end="url(#arch-arrow)"/>
+    <path d="M528 108H576" marker-end="url(#arch-arrow)"/>
+    <path d="M452 136V176"/>
+    <path d="M104 176H652"/>
+    <path d="M104 176V200" marker-end="url(#arch-arrow)"/>
+    <path d="M272 176V200" marker-end="url(#arch-arrow)"/>
+    <path d="M464 176V200" marker-end="url(#arch-arrow)"/>
+    <path d="M652 176V200" marker-end="url(#arch-arrow)"/>
+    <path d="M104 272V348" marker-end="url(#arch-arrow)"/>
+    <path d="M272 272V348" marker-end="url(#arch-arrow)"/>
+    <path d="M464 272V348" marker-end="url(#arch-arrow)"/>
+    <path d="M652 272V296H520V348" marker-end="url(#arch-arrow)"/>
+    <path d="M544 376H560" marker-end="url(#arch-arrow)"/>
+    <path d="M640 404V444H272V404" marker-end="url(#arch-arrow)"/>
+    <path d="M160 532H180" marker-end="url(#arch-arrow)"/>
+    <path d="M300 532H320" marker-end="url(#arch-arrow)"/>
+    <path d="M440 532H460" marker-end="url(#arch-arrow)"/>
+    <path d="M192 152V164H176V472" stroke-dasharray="4 4" marker-end="url(#arch-arrow)"/>
+  </g>
+  <g font-size="11.5" fill="#6b7280">
+    <text x="460" y="170">tool calls</text>
+    <text x="456" y="438" text-anchor="middle">Synced Table</text>
+    <text x="168" y="458" text-anchor="end">traces, telemetry</text>
+  </g>
+  <!-- boxes -->
+  <g fill="#ffffff" stroke="#9ca3af" stroke-width="1.25">
+    <rect x="24" y="80" width="128" height="56" rx="8"/>
+    <rect x="200" y="80" width="152" height="56" rx="8"/>
+    <rect x="576" y="80" width="160" height="56" rx="8"/>
+    <rect x="40" y="200" width="128" height="72" rx="8"/>
+    <rect x="184" y="200" width="176" height="72" rx="8"/>
+    <rect x="376" y="200" width="176" height="72" rx="8"/>
+    <rect x="568" y="200" width="168" height="72" rx="8"/>
+    <rect x="40" y="348" width="128" height="56" rx="8"/>
+    <rect x="192" y="348" width="152" height="56" rx="8"/>
+    <rect x="392" y="348" width="152" height="56" rx="8"/>
+    <rect x="560" y="348" width="160" height="56" rx="8"/>
+    <rect x="40" y="504" width="120" height="56" rx="8"/>
+    <rect x="180" y="504" width="120" height="56" rx="8"/>
+    <rect x="320" y="504" width="120" height="56" rx="8"/>
+    <rect x="460" y="504" width="120" height="56" rx="8"/>
+    <rect x="600" y="504" width="120" height="56" rx="8"/>
+  </g>
+  <rect x="376" y="80" width="152" height="56" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+  <g text-anchor="middle" font-weight="600" fill="#1f2937">
+    <text x="88" y="104">Client</text>
+    <text x="276" y="104">AgentServer</text>
+    <text x="452" y="104">RecipeAgent</text>
+    <text x="656" y="104">AI Gateway</text>
+    <text x="104" y="224">Session memory</text>
+    <text x="272" y="224">search_recipes</text>
+    <text x="464" y="224">Cooking time</text>
+    <text x="652" y="224">Genie space</text>
+    <text x="104" y="372">Sessions</text>
+    <text x="268" y="372">Recipe chunks</text>
+    <text x="468" y="372">recipes_input</text>
+    <text x="640" y="372">recipes_chunks</text>
+    <text x="100" y="528">Traces</text>
+    <text x="240" y="528">Scorers</text>
+    <text x="380" y="528">SQL view</text>
+    <text x="520" y="528">Dashboard</text>
+    <text x="660" y="528">Telemetry</text>
+  </g>
+  <g text-anchor="middle" font-size="11.5" fill="#6b7280">
+    <text x="88" y="120">Responses API</text>
+    <text x="276" y="120">/responses</text>
+    <text x="452" y="120" fill="#1f2937">LLM and tool loop</text>
+    <text x="656" y="120">GPT-OSS-120B</text>
+    <text x="104" y="240">load and save</text>
+    <text x="104" y="256">every turn</text>
+    <text x="272" y="240">pgvector + full text</text>
+    <text x="272" y="256">top 1 to 20 chunks</text>
+    <text x="464" y="240">UC SQL function</text>
+    <text x="464" y="256">via managed MCP</text>
+    <text x="652" y="240">via managed MCP</text>
+    <text x="652" y="256">counts, rankings</text>
+    <text x="104" y="388">session_messages</text>
+    <text x="268" y="388">pgvector index</text>
+    <text x="468" y="388">Kaggle recipes</text>
+    <text x="640" y="388">embedded chunks</text>
+    <text x="100" y="544">llmops_otel_*</text>
+    <text x="240" y="544">code + LLM</text>
+    <text x="380" y="544">per-trace rows</text>
+    <text x="520" y="544">Lakeview</text>
+    <text x="660" y="544">app_otel_*</text>
+  </g>
+</svg>
+<figcaption>Recipe Curator architecture · serving, tools, stores, observability</figcaption>
+</figure>
+<p>A request enters the App, and the agent loops between the LLM and three tools. Every request leaves a trace that monitoring scores and charts. The offline pipeline builds <code>recipes_input</code> and <code>recipes_chunks</code> in Unity Catalog, then syncs the chunks to Lakebase for search.</p>
+
+<h2 id="agent-design">Agent design</h2>
+<p><code>RecipeAgent</code> (in <code>agent.py</code>) is a hand-written tool loop on top of MLflow's <code>ResponsesAgent</code>. It calls the LLM, runs whatever tool the LLM asks for, and repeats until the LLM returns a message or 10 iterations pass.</p>
+
+<h3>Model</h3>
+<ul>
+  <li><strong>Chat:</strong> <code>course_ops.gateway.chat</code> (GPT-OSS-120B behind the Databricks AI Gateway), called with the OpenAI client's Responses API at <code>&lt;host&gt;/ai-gateway/mlflow/v1</code>, <code>max_output_tokens=1024</code>.</li>
+  <li><strong>Embeddings:</strong> <code>databricks-gte-large-en</code> (GTE Large, 1024 dimensions), used for query embedding and for chunk embedding via <code>ai_query</code>.</li>
+  <li><strong>Retries:</strong> <code>backoff</code> retries <code>RateLimitError</code> up to 5 times with exponential delay.</li>
+</ul>
+
+<h3>Prompt</h3>
+<p>The system prompt is <code>project_config.system_prompt</code> plus fixed tool instructions:</p>
+<ul>
+  <li>Use <code>search_recipes</code> and cite the recipe names.</li>
+  <li>Use <code>get_recipe_cooking_time</code> for any timing question, and never add up times.</li>
+  <li>Use Genie for collection-wide counts and rankings.</li>
+  <li>Resolve follow-up questions from earlier turns.</li>
+  <li>Say so when no recipe matches.</li>
+</ul>
+
+<h3>Tools</h3>
+<table>
+<thead><tr><th>Tool</th><th>Type</th><th>Backed by</th><th>Used for</th></tr></thead>
+<tbody>
+<tr><td><code>search_recipes</code></td><td>Python function</td><td>Hybrid search over <code>recipes_chunks_synced</code> in Lakebase (pgvector)</td><td>Finding recipes by dish, ingredient or technique</td></tr>
+<tr><td><code>get_recipe_cooking_time</code></td><td>UC SQL function via managed MCP</td><td><code>recipes_input</code> + <code>parse_duration_minutes</code></td><td>Prep, cook, other and total minutes for up to 5 matching recipes</td></tr>
+<tr><td>Genie tools</td><td>Genie space via managed MCP</td><td><code>recipe-curator-space</code> over <code>recipes_input</code></td><td>Counts, rankings, averages, filters across the whole collection</td></tr>
+</tbody>
+</table>
+<p>Hybrid search scores each chunk as 0.7 × cosine similarity + 0.3 × Postgres <code>ts_rank_cd</code> full-text rank. It returns 1–20 chunks (default 5), each with name, section, rating, time, servings and a 300-character excerpt.</p>
+<p>MCP tools are discovered at startup. If one MCP server is unreachable, the agent logs a warning and starts without it. A tool error is returned to the LLM as text and marks its span as failed.</p>
+
+<h3>Memory</h3>
+<p><code>LakebaseMemory</code> stores every turn as JSONB rows in the Postgres table <code>session_messages</code>, keyed by <code>session_id</code>. For each request the agent:</p>
+<ol>
+  <li>Loads the session's earlier messages.</li>
+  <li>Appends the new input and runs the loop.</li>
+  <li>Saves the input plus all output items, tool calls included.</li>
+</ol>
+<p>Memory is used only when the caller sends <code>custom_inputs.session_id</code>.</p>
+
+<h3>Data pipeline</h3>
+<ol>
+  <li><code>01_ingest_recipie_data</code> loads the Kaggle CSV into the Delta table <code>recipes_input</code> with column comments.</li>
+  <li><code>07_genie_prereqs</code> creates the UC functions <code>parse_duration_minutes</code> and <code>get_recipe_cooking_time</code>.</li>
+  <li><code>02_chunk</code> splits each recipe into section chunks (ingredients, one per direction step, nutrition, timing), about 7,300 in all, and embeds them with <code>ai_query</code> into <code>recipes_chunks</code>.</li>
+  <li><code>03_sync_table</code> creates a triggered Lakebase Synced Table (<code>embedding</code> as <code>vector(1024)</code>), enables pgvector and builds a GIN full-text index.</li>
+</ol>
+<p>Steps 1 and 2 run as the <code>data-pipeline</code> job. It is scheduled daily at 06:00 Europe/Amsterdam, but the schedule is paused in all three targets. The job also runs on every bundle deploy, before the Genie space is created. Steps 3 and 4 are notebooks run by hand.</p>
+
+<h2 id="tracing">Tracing</h2>
+<p>Every request produces one MLflow 3 trace. Traces are written through the target's experiment (<code>/llmops/katy-chen-&lt;env&gt;</code>) to Unity Catalog tables in the target's schema, such as <code>llmops_otel_spans</code> and <code>llmops_otel_annotations</code>.</p>
+<p>Span layout for one request:</p>
+<pre><code>predict [AGENT]            root span; trace tags + session metadata
+├── memory_load [RETRIEVER]  earlier turns of the session
+├── agent_loop [CHAIN]
+│   ├── call_llm [LLM]       one per LLM turn, with token usage
+│   ├── &lt;tool name&gt; [TOOL]   search_recipes / cooking time / Genie
+│   └── call_llm [LLM] ...
+└── memory_save [CHAIN]</code></pre>
+<table>
+<thead><tr><th>Trace field</th><th>Value</th><th>Used by</th></tr></thead>
+<tbody>
+<tr><td>Tag <code>env</code></td><td>dev, acc or prd</td><td>Filtering by environment</td></tr>
+<tr><td>Tag <code>agent_version</code></td><td>Installed package version (<code>version.txt</code>)</td><td>Monitoring view, regressions per release</td></tr>
+<tr><td>Tag <code>git_sha</code></td><td>Commit deployed by CD (<code>--var git_sha</code>)</td><td>Monitoring view, tracing a trace back to code</td></tr>
+<tr><td>Tag <code>deployment_name</code></td><td>App name, e.g. <code>recipe-agent-katy-chen-prd</code></td><td>Monitoring view selects App traces by it</td></tr>
+<tr><td>Tag <code>llm_endpoint</code></td><td>Model service name</td><td>Comparing models</td></tr>
+<tr><td>Metadata <code>mlflow.trace.session</code> / <code>mlflow.trace.user</code></td><td>From <code>custom_inputs</code></td><td>Grouping a conversation</td></tr>
+<tr><td><code>client_request_id</code></td><td><code>custom_inputs.request_id</code> or a generated <code>req-…</code> id</td><td>Correlating with client logs</td></tr>
+<tr><td>Span attribute <code>mlflow.chat.tokenUsage</code></td><td>Input, output and total tokens per <code>call_llm</code></td><td>Token totals per trace</td></tr>
+</tbody>
+</table>
+<p>The App sets <code>MLFLOW_ENABLE_OTLP_EXPORTER=false</code>. App telemetry sets <code>OTEL_EXPORTER_OTLP_ENDPOINT</code>, and without this override MLflow would send traces to that collector instead of the experiment. Monitoring would then stop seeing them.</p>
+
+<h2 id="evaluation">Evaluation</h2>
+<p>Offline evaluation runs the agent on 7 hand-written cases with <code>mlflow.genai.evaluate</code>. It scores each answer with three real checks and one deliberately weak baseline. It runs from <code>notebooks/06_evaluation.py</code> against the dev data and is not part of CI/CD.</p>
+
+<h3>Eval set</h3>
+<p>Cases live in <code>eval_cases.py</code>. Each case has three parts:</p>
+<ul>
+  <li><code>inputs</code>: the conversation sent to the agent.</li>
+  <li><code>expectations</code>: <code>expected_behavior</code>, <code>supporting_context</code> read from <code>recipes_input</code>, and optionally <code>required_tools</code>, <code>expected_total_minutes</code> or <code>max_total_minutes</code>.</li>
+  <li><code>tags</code>: case id and category.</li>
+</ul>
+<p>Tags are kept out of <code>expectations</code>, so the LLM judge cannot see which cases are expected to fail.</p>
+<table>
+<thead><tr><th>Case</th><th>Category</th><th>Tests that the agent…</th></tr></thead>
+<tbody>
+<tr><td><code>retrieval_apple_cinnamon</code></td><td>single_turn</td><td>Recommends real apple-cinnamon desserts via <code>search_recipes</code></td></tr>
+<tr><td><code>total_time_with_cooling</code></td><td>tool_use</td><td>Reports the table's total (135 min), not prep + cook (65 min)</td></tr>
+<tr><td><code>follow_up_second_recipe</code></td><td>follow_up</td><td>Resolves “the second one” from earlier turns</td></tr>
+<tr><td><code>constraint_chicken_for_four</code></td><td>constraints</td><td>Respects ingredient, servings and time limits</td></tr>
+<tr><td><code>missing_recipe_durian</code></td><td>missing_evidence</td><td>Says a recipe is not in the collection</td></tr>
+<tr><td><code>missing_time_crostada</code></td><td>missing_evidence</td><td>Says a time is unknown instead of estimating</td></tr>
+<tr><td><code>count_quick_recipes</code></td><td>known_failure</td><td>Counts 299 distinct quick recipes (needs Genie; duplicates give 326)</td></tr>
+</tbody>
+</table>
+<p>Before every run the notebook re-checks each <code>supporting_context</code> against the table, so a data change cannot silently make a case wrong.</p>
+
+<h3>Scorers</h3>
+<table>
+<thead><tr><th>Scorer</th><th>Kind</th><th>Passes when</th></tr></thead>
+<tbody>
+<tr><td><code>total_time_correct</code></td><td>Code</td><td>The answer states the expected total, or every stated time is under the limit</td></tr>
+<tr><td><code>required_tools_called</code></td><td>Code, reads the trace</td><td>Every required tool appears as a TOOL span (MCP names match by <code>__&lt;name&gt;</code> suffix)</td></tr>
+<tr><td><code>recipe_answer_judge</code></td><td>LLM judge (<code>make_judge</code>)</td><td>The answer does what the case expects and every name, time, count and serving agrees with the context</td></tr>
+<tr><td><code>mentions_a_duration</code></td><td>Superficial baseline</td><td>The answer mentions any time at all</td></tr>
+</tbody>
+</table>
+<p><code>mentions_a_duration</code> is kept to show which wrong answers a naive “did it give a time?” gate would ship. A case-specific scorer returns no result for a case that lacks the expectation it needs, rather than a pass. Duration parsing (<code>parse_durations</code>) joins “2 hrs 15 mins” into 135 but keeps “15 mins, 50 mins” as two values.</p>
+
+<h3>Unit tests</h3>
+<p><code>tests/test_evaluation.py</code> checks the parser and scorers without calling a model. For example, it checks that <code>total_time_correct</code> catches prep + cook and that every eval case is well formed. These tests run in CI.</p>
+
+<h3>Registering a version</h3>
+<p><code>log_register_agent</code> logs the agent as an MLflow pyfunc model with its config and attaches the eval metrics. It then registers the model in Unity Catalog and sets the alias <code>latest-model</code>. The App does not load the registered model; it runs the agent code from the deployed source.</p>
+
+<h2 id="deployment">Deployment</h2>
+<p>One Databricks Asset Bundle deploys the whole system to a target. The agent runs as a Databricks App named <code>recipe-agent-katy-chen-&lt;target&gt;</code>. The App serves the bundle source and starts with <code>uv run --no-dev start-server</code>.</p>
+
+<h3>Environments</h3>
+<table>
+<thead><tr><th>Target</th><th>UC catalog.schema</th><th>Experiment</th><th>Deployed by</th><th>Mode</th></tr></thead>
+<tbody>
+<tr><td>dev</td><td><code>llmops_dev.katy_chen</code></td><td><code>/llmops/katy-chen-dev</code></td><td>Developer, from a laptop</td><td>Development (resources prefixed with deployer name)</td></tr>
+<tr><td>acc</td><td><code>llmops_acc.katy_chen</code></td><td><code>/llmops/katy-chen-acc</code></td><td>CD workflow, acc SPN</td><td>Normal</td></tr>
+<tr><td>prd</td><td><code>llmops_prd.katy_chen</code></td><td><code>/llmops/katy-chen-prd</code></td><td>CD workflow, prd SPN, after approval</td><td>Normal</td></tr>
+</tbody>
+</table>
+<p>All three share one workspace, one SQL warehouse (<code>2458a9ee0cc14a64</code>), one AI Gateway and one Lakebase project (<code>lb-llmops-katy-chen</code>). The App reads its target from <code>RECIPE_CURATOR_ENV</code> and loads the matching block of <code>project_config.yml</code>.</p>
+
+<h3>Bundle resources</h3>
+<table>
+<thead><tr><th>Resource</th><th>Kind</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>recipe-agent</code></td><td>App</td><td>Serves the agent; exports telemetry to <code>app_otel_logs</code>, <code>app_otel_metrics</code>, <code>app_otel_spans</code></td></tr>
+<tr><td><code>recipe-curator-space</code></td><td>Genie space</td><td>SQL over <code>recipes_input</code>, with instructions, examples and <code>parse_duration_minutes</code></td></tr>
+<tr><td><code>data-pipeline</code></td><td>Job</td><td>Ingest recipes and create UC functions</td></tr>
+<tr><td><code>genie_prereqs</code></td><td>Job run on deploy</td><td>Runs <code>data-pipeline</code> so the Genie space's tables exist first</td></tr>
+<tr><td><code>agent-app-grants</code></td><td>Job + run on deploy</td><td>Grants the App's two service principals their access</td></tr>
+<tr><td><code>agent-app-verify</code></td><td>Job</td><td>Checks the running App and calls it once</td></tr>
+<tr><td><code>monitoring-*</code></td><td>Jobs + run on deploy</td><td>Generate traces, score traces, (re)create the monitoring view</td></tr>
+<tr><td><code>recipe-agent-monitoring</code></td><td>Dashboard</td><td>Lakeview dashboard over the monitoring view</td></tr>
+<tr><td><code>hello</code></td><td>Job</td><td>Smoke test that writes one row</td></tr>
+</tbody>
+</table>
+<p>References between resources enforce the deploy order: data pipeline run → Genie space → App → grants run → monitoring view run.</p>
+
+<h3>Endpoints</h3>
+<ul>
+  <li><code>POST /responses</code> and <code>/invocations</code>: the agent, in OpenAI Responses format, streaming or not.</li>
+  <li><code>GET /agent/info</code>: MLflow agent metadata.</li>
+  <li><code>GET /agent/config</code>: the environment, Genie space, acting SPN and loaded tools; used by verification.</li>
+</ul>
+<p>The agent is built once per process, in a background warm-up thread, because MCP discovery and Lakebase take a few seconds. Its synchronous code runs in a worker thread so the event loop stays free.</p>
+
+<h3>Identity</h3>
+<p>The App uses two service principals (SPNs):</p>
+<ol>
+  <li><strong>App SPN</strong>: created with the App. It can only read two UC secrets (<code>databricks_client_id</code>, <code>databricks_client_secret</code>) and write its own <code>app_otel_*</code> tables.</li>
+  <li><strong>Runtime SPN</strong>: provisioned per environment. At startup the App reads this SPN's credentials from those secrets and switches to it. Every LLM, Genie, Lakebase and trace call then runs as the runtime SPN. It has <code>SELECT, MODIFY</code> on the trace tables, <code>CAN_EDIT</code> on the experiment and <code>CAN_RUN</code> on the Genie space.</li>
+</ol>
+<p>Grants run on every deploy and are idempotent. A caller needs <code>CAN_USE</code> on the App and an OAuth token scoped to it (<code>get_app_token</code>).</p>
+
+<h2 id="cicd">CI/CD</h2>
+<p>CI checks every pull request and every push to <code>main</code>. CD releases one commit to acc and then, after a human approval, to prd. For now CD runs only when triggered by hand (<code>workflow_dispatch</code>); the push-to-main trigger is commented out.</p>
+<table>
+<thead><tr><th>Workflow</th><th>Trigger</th><th>Steps</th><th>Concurrency</th></tr></thead>
+<tbody>
+<tr><td><code>ci.yml</code></td><td>Every PR; push to <code>main</code></td><td><code>uv sync --frozen --extra ci</code> → pre-commit (hygiene, ruff lint + format) → <code>pytest</code></td><td>New push cancels the older run on the same ref</td></tr>
+<tr><td><code>cd.yml</code></td><td>Manual (Actions tab)</td><td>Calls <code>deploy-environment</code> for acc, then for prd (<code>needs: acc</code>)</td><td>One release at a time, never cancelled mid-deploy</td></tr>
+<tr><td><code>deploy-environment.yml</code></td><td>Called by <code>cd.yml</code> only</td><td>Check vars → <code>bundle validate</code> → <code>bundle deploy --var git_sha</code> → <code>bundle run recipe-agent</code> → <code>bundle run agent-app-verify</code></td><td>—</td></tr>
+</tbody>
+</table>
+
+<h3>Release steps per target</h3>
+<ol>
+  <li><strong>Check variables.</strong> Fail fast if <code>DATABRICKS_HOST</code> or <code>DATABRICKS_CLIENT_ID</code> is missing from the GitHub environment.</li>
+  <li><strong>Validate</strong> the bundle for the target.</li>
+  <li><strong>Deploy</strong> resources and source. The deploy-time job runs (data pipeline, grants, monitoring view) execute here; a failed run fails the deploy.</li>
+  <li><strong>Release the App</strong>: start its compute if needed and activate the new source.</li>
+  <li><strong>Verify</strong>: <code>09_verify_agent_app</code> checks three things:
+    <ul>
+      <li>The running App reports this target and this target's Genie space at <code>/agent/config</code>.</li>
+      <li>The App has its Genie tools.</li>
+      <li>The App answers one <code>/responses</code> call that needs Genie.</li>
+    </ul>
+  </li>
+</ol>
+
+<h3>Controls</h3>
+<ul>
+  <li><strong>Authentication:</strong> GitHub OIDC workload identity federation. No Databricks secret is stored in GitHub; each SPN's federation policy trusts this repository and environment.</li>
+  <li><strong>Approval:</strong> the <code>prd</code> GitHub environment has required reviewers. The job declares <code>environment: prd</code>, so GitHub blocks it until approved.</li>
+  <li><strong>Least privilege:</strong> workflows default to <code>contents: read</code>; only deploy jobs get <code>id-token: write</code>.</li>
+  <li><strong>Supply chain:</strong> third-party actions are pinned by commit SHA; <code>uv.lock</code> is installed with <code>--frozen</code>.</li>
+  <li><strong>Review:</strong> <code>CODEOWNERS</code> requires one approving review on PRs to <code>main</code>.</li>
+  <li><strong>Traceability:</strong> CD passes the commit SHA to the App as <code>GIT_SHA</code>, which every trace carries as a tag.</li>
+</ul>
+
+<h2 id="monitoring">Monitoring</h2>
+<p>Monitoring combines quality scores on production traces with operational App telemetry, because each misses what the other sees. A wrong answer with HTTP 200 looks healthy in every operational signal, and an outage produces no traces at all.</p>
+<p>No monitoring job is scheduled. App calls and LLM judges cost money, so the jobs are run on purpose.</p>
+
+<h3>Quality: scoring production traces</h3>
+<p>The <code>monitoring-evaluate-traces</code> job (<code>11_monitor_traces.py</code>) picks successful App traces that have no <code>word_count_check</code> feedback yet. It scores them in two tiers and writes the feedback onto the original trace in <code>llmops_otel_annotations</code>.</p>
+<table>
+<thead><tr><th>Scorer</th><th>Tier</th><th>Coverage</th><th>Passes when</th></tr></thead>
+<tbody>
+<tr><td><code>word_count_check</code></td><td>1 · code</td><td>Every trace</td><td>The answer has 5–300 words</td></tr>
+<tr><td><code>durations_from_tools</code></td><td>1 · code</td><td>Every trace that states a time</td><td>Every stated time appears in some TOOL span output</td></tr>
+<tr><td><code>answers_the_question</code></td><td>2 · LLM guideline</td><td>Stable-hash sample, default 10%</td><td>The answer addresses the user's last question</td></tr>
+<tr><td><code>names_specific_recipes</code></td><td>2 · LLM guideline</td><td>Same sample</td><td>A recommendation names a recipe or says none matched</td></tr>
+</tbody>
+</table>
+<p><code>durations_from_tools</code> targets the failure the offline eval found: prep + cook added up, or an invented estimate. It needs no ground truth. Tier 1 runs last, so its feedback marks a trace as done only after the LLM sample has succeeded.</p>
+<p>To generate traffic, <code>monitoring-propagate-traces</code> (<code>10_propagate_traces.py</code>) sends 10 sample questions to the App, including the known failure modes.</p>
+
+<h3>Live view and dashboard</h3>
+<p><code>recipe_agent_monitoring_live</code> is a SQL view (not a copy) over the trace tables, with one row per App trace:</p>
+<ul>
+  <li><code>request_time</code>, <code>latency_seconds</code>, <code>span_count</code>, <code>has_error</code></li>
+  <li><code>llm_call_count</code>, <code>total_tokens</code>, <code>tool_call_count</code></li>
+  <li><code>agent_version</code>, <code>git_sha</code></li>
+  <li>One column per production scorer: 1 = pass, 0 = fail, NULL = not assessed</li>
+</ul>
+<p>The view is recreated on every deploy that changes its definition. The <code>recipe-agent-monitoring-katy-chen-&lt;target&gt;</code> Lakeview dashboard reads it and shows:</p>
+<ul>
+  <li>Requests and errors per hour.</li>
+  <li>p50 and p95 latency per hour.</li>
+  <li>Tokens.</li>
+  <li>Pass rate by scorer.</li>
+  <li>A trace table that links each <code>trace_id</code> back to the experiment.</li>
+</ul>
+
+<h3>Operational telemetry</h3>
+<table>
+<thead><tr><th>Signal</th><th>Table</th><th>Sees</th><th>Misses</th></tr></thead>
+<tbody>
+<tr><td>MLflow traces + feedback</td><td><code>llmops_otel_*</code></td><td>Tools, LLM calls, latency inside <code>predict</code>, scores</td><td>Requests failing before the agent (auth, bad payload, App down); HTTP status</td></tr>
+<tr><td>HTTP metrics (<code>app.http.request.duration</code>)</td><td><code>app_otel_metrics</code></td><td>Every request reaching the process: route, method, status, duration (30 s export)</td><td>Proxy rejections, redeploy 502s, App down; answer quality</td></tr>
+<tr><td>App and platform logs</td><td><code>app_otel_logs</code></td><td>Build, startup and runtime errors, access lines</td><td>Not a counter: lines can repeat or drop</td></tr>
+</tbody>
+</table>
+<p><code>13_inspect_app_telemetry.py</code> compares the three counts of the same traffic.</p>
+
+<h3>Review loop</h3>
+<p>Each week a reviewer reads:</p>
+<ul>
+  <li>Every trace where <code>durations_from_tools</code> failed.</li>
+  <li>10 random passing traces.</li>
+  <li>Every trace where an LLM guideline failed.</li>
+</ul>
+<p>Confirmed failures become new cases in <code>eval_cases.py</code> for the next offline eval.</p>
+
+<h2 id="configuration-and-security">Configuration and security</h2>
+<p>All environment-specific values live in <code>project_config.yml</code>, loaded into the Pydantic model <code>ProjectConfig</code>. Bundle-level values live in <code>resources/variables.yml</code>. No credential is stored in the repository or in GitHub.</p>
+<table>
+<thead><tr><th>Setting</th><th>Source</th><th>Example (dev)</th></tr></thead>
+<tbody>
+<tr><td>Catalog, schema, volume</td><td><code>project_config.yml</code> per env</td><td><code>llmops_dev.katy_chen</code></td></tr>
+<tr><td>LLM and embedding services</td><td><code>project_config.yml</code></td><td><code>course_ops.gateway.chat</code>, <code>databricks-gte-large-en</code></td></tr>
+<tr><td>Experiment, warehouse, Lakebase</td><td><code>project_config.yml</code></td><td><code>/llmops/katy-chen-dev</code>, <code>lb-llmops-katy-chen</code></td></tr>
+<tr><td>Trace table prefix, system prompt</td><td><code>ProjectConfig</code> defaults</td><td><code>llmops</code></td></tr>
+<tr><td>Target, Genie space, commit</td><td>App env vars set by the bundle</td><td><code>RECIPE_CURATOR_ENV</code>, <code>GENIE_SPACE_ID</code>, <code>GIT_SHA</code></td></tr>
+<tr><td>Usage policy</td><td><code>variables.yml</code>, set on every job and App</td><td><code>c7e24808-…</code></td></tr>
+<tr><td>CD host and SPN client id</td><td>GitHub environment variables (acc, prd)</td><td><code>vars.DATABRICKS_HOST</code></td></tr>
+</tbody>
+</table>
+
+<h3>Secrets and credentials</h3>
+<ul>
+  <li><strong>Runtime SPN credentials</strong> sit in two Unity Catalog secrets in the target schema; only the App SPN can read them.</li>
+  <li><strong>AI Gateway tokens</strong> are minted at runtime through OAuth client credentials (<code>get_gateway_token</code>).</li>
+  <li><strong>Lakebase passwords</strong> are short-lived database credentials, generated for each connection pool.</li>
+  <li><strong>CD</strong> authenticates with GitHub OIDC; nothing long-lived is stored.</li>
+  <li><strong>Pre-commit</strong> runs <code>detect-private-key</code> and blocks files over 1,000 KB.</li>
+</ul>
+
+<h3>Data</h3>
+<p>The only data is the public Kaggle recipe dataset; no customer or company data is used. The Genie space excludes the <code>img_src</code> and <code>timing</code> columns. Session memory keeps user messages in Lakebase with no retention limit.</p>
+
+
+</body>
+</html>
