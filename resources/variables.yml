@@ -14,3 +14,7 @@ variables:
   warehouse_id:
     description: SQL warehouse used by the Genie space.
     default: "2458a9ee0cc14a64"
+
+  git_sha:
+    description: Commit being deployed; CD passes it with --var, so the running App records its revision.
+    default: local

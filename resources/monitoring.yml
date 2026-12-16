@@ -1,0 +1,98 @@
+# Production monitoring of the agent App (lecture 6).
+#
+#   databricks bundle run monitoring-propagate-traces -t dev   # 10: send sample requests to the App
+#   databricks bundle run monitoring-evaluate-traces -t dev    # 11: score new traces (LLM sample + code checks)
+#   databricks bundle run monitoring-view -t dev               # 12: (re)create the live view
+#
+# None of the jobs has a schedule: App calls and LLM judges cost usage, so run them on purpose.
+# The view is also created on deploy (job run below), after the grants run has made sure the
+# experiment and its llmops_otel_* tables exist. The dashboard reads the view.
+resources:
+  jobs:
+    monitoring-propagate-traces:
+      name: monitoring-propagate-traces-katy-chen-${bundle.target}
+      budget_policy_id: "${var.usage_policy_id}"
+      parameters:
+        - name: env
+          default: ${bundle.target}
+        - name: app_name
+          default: ${resources.apps.recipe-agent.name}
+        - name: request_count
+          default: "10"
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"
+            dependencies:
+              - ../dist/*.whl
+      tasks:
+        - task_key: propagate_traces
+          environment_key: default
+          notebook_task:
+            notebook_path: ../notebooks/10_propagate_traces.py
+
+    monitoring-evaluate-traces:
+      name: monitoring-evaluate-traces-katy-chen-${bundle.target}
+      budget_policy_id: "${var.usage_policy_id}"
+      parameters:
+        - name: env
+          default: ${bundle.target}
+        - name: app_name
+          default: ${resources.apps.recipe-agent.name}
+        - name: llm_sample_rate
+          default: "0.1"
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"
+            dependencies:
+              - ../dist/*.whl
+      tasks:
+        - task_key: evaluate_traces
+          environment_key: default
+          notebook_task:
+            notebook_path: ../notebooks/11_monitor_traces.py
+
+    monitoring-view:
+      name: monitoring-view-katy-chen-${bundle.target}
+      budget_policy_id: "${var.usage_policy_id}"
+      parameters:
+        - name: env
+          default: ${bundle.target}
+        - name: app_name
+          default: ${resources.apps.recipe-agent.name}
+        # Set by the deploy-time run only, to order it after the grants run.
+        - name: grants_result
+          default: ""
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"
+            dependencies:
+              - ../dist/*.whl
+      tasks:
+        - task_key: create_view
+          environment_key: default
+          notebook_task:
+            notebook_path: ../notebooks/12_monitoring_view.py
+
+  job_runs:
+    # Referencing the grants run's result orders this run after it (as genie_space.yml does with
+    # the genie_prereqs run). Re-fires when the view's definition changes.
+    monitoring_view:
+      job_id: ${resources.jobs.monitoring-view.id}
+      job_parameters:
+        grants_result: ${resources.job_runs.agent_app_grants.state.result_state}
+      lifecycle:
+        triggers:
+          - on_file_change: ../notebooks/12_monitoring_view.py
+          - on_file_change: ../src/recipe_curator/monitoring.py
+
+  dashboards:
+    recipe-agent-monitoring:
+      display_name: recipe-agent-monitoring-katy-chen-${bundle.target}
+      file_path: ../dashboards/recipe_agent_monitoring.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      # The datasets name the view without catalog and schema; each target fills in its own.
+      dataset_catalog: ${var.catalog}
+      dataset_schema: ${var.schema}

@@ -18,8 +18,9 @@ from recipe_curator.config import get_env, load_config
 # Create Spark session
 spark = SparkSession.builder.getOrCreate()
 
-# Load config
-env = get_env()
+# Load config: the job's env parameter picks the target's catalog (falls back to $ENV, then dev)
+dbutils.widgets.text("env", get_env())
+env = dbutils.widgets.get("env")
 cfg = load_config("../project_config.yml", env)
 
 CATALOG = cfg.catalog

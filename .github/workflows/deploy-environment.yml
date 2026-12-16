@@ -1,0 +1,55 @@
+# Deploys the bundle to one target (acc or prd) and releases the App. Called by cd.yml, never directly.
+#
+# The target also selects the GitHub environment of the same name. That environment holds the
+# workspace host and the deployment SPN's client ID as variables, and for prd its required
+# reviewers: declaring `environment:` on the job is what makes GitHub enforce that approval.
+#
+# Authentication is OIDC (workload identity federation): no Databricks secret is stored in GitHub.
+# The SPN's federation policy must trust this repository and environment.
+name: deploy-environment
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: Bundle target and GitHub environment (acc or prd).
+        required: true
+        type: string
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.target }}
+    permissions:
+      contents: read
+      id-token: write # lets the Databricks CLI request a GitHub OIDC token
+    env:
+      DATABRICKS_AUTH_TYPE: github-oidc
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_CLIENT_ID: ${{ vars.DATABRICKS_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0 (the wheel build runs `uv build`)
+      - uses: databricks/setup-cli@483500c487a296b26b5875a07decbd6e7b1b58c5 # v1.24.0
+
+      - name: Check the environment's variables are set
+        run: |
+          test -n "$DATABRICKS_HOST" || { echo "::error::vars.DATABRICKS_HOST is not set in environment ${{ inputs.target }}"; exit 1; }
+          test -n "$DATABRICKS_CLIENT_ID" || { echo "::error::vars.DATABRICKS_CLIENT_ID is not set in environment ${{ inputs.target }}"; exit 1; }
+
+      - name: Validate bundle
+        run: databricks bundle validate --target "${{ inputs.target }}"
+
+      # Creates or updates the resources and uploads the source. The deploy-triggered job runs
+      # (Genie prerequisites, App grants) execute during this step.
+      - name: Deploy bundle
+        run: databricks bundle deploy --target "${{ inputs.target }}" --var="git_sha=${GITHUB_SHA}"
+
+      # Starts the App's compute if needed and activates the newly uploaded source.
+      - name: Release App
+        run: databricks bundle run recipe-agent --target "${{ inputs.target }}"
+
+      # Checks the running App uses this target's environment and Genie space, then calls it.
+      - name: Verify App
+        run: databricks bundle run agent-app-verify --target "${{ inputs.target }}"

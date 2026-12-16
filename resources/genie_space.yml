@@ -1,3 +1,5 @@
+# Created after the genie_prereqs job run succeeds: the description references the run's
+# result, which orders the space after it (genie_prereqs.job_run.yml).
 resources:
   genie_spaces:
     recipe-curator-space:
@@ -5,6 +7,7 @@ resources:
       description: >-
         Ask questions about the recipes ingested from the Kaggle dataset
         'Better Recipes for a Better Life' (table recipes_input).
+        Source tables built by the data-pipeline run: ${resources.job_runs.genie_prereqs.state.result_state}.
       warehouse_id: "${var.warehouse_id}"
       # Genie validates this strictly: every id is 32 lowercase hex characters, id-keyed
       # lists are sorted by id, and column_configs are sorted by column_name.
@@ -94,7 +97,7 @@ resources:
                 - "FROM ${var.catalog}.${var.schema}.recipes_input "
                 - "GROUP BY 1 ORDER BY recipe_count DESC"
           # UC functions Genie may call in its SQL. They must exist before the space is deployed
-          # (parse_duration_minutes is created in notebooks/04_custom_tools.py).
+          # (the genie_prereqs job run creates parse_duration_minutes, see notebooks/07_genie_prereqs.py).
           sql_functions:
             - id: "40000000000000000000000000000001"
               identifier: "${var.catalog}.${var.schema}.parse_duration_minutes"

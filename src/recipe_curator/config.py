@@ -22,6 +22,9 @@ class ProjectConfig(BaseModel):
     warehouse_id: str = Field(..., description="Warehouse ID")
     lakebase_instance: str = Field(..., description="Lakebase instance name")
     genie_space_id: str | None = Field(None, description="Genie space ID for MCP integration")
+    trace_table_prefix: str = Field(
+        default="llmops", description="Prefix of the Unity Catalog tables MLflow writes traces to"
+    )
     system_prompt: str = Field(
         default="You are a helpful AI assistant that helps users find and understand recipies.",
         description="System prompt for the agent",
@@ -56,6 +59,11 @@ class ProjectConfig(BaseModel):
     def schema(self) -> str:
         """Alias for db_schema for backward compatibility."""
         return self.db_schema
+
+    @property
+    def experiment_name(self) -> str:
+        """MLflow experiment name (the experiment path in the workspace)."""
+        return self.experiment_path
 
     @property
     def full_schema_name(self) -> str:
