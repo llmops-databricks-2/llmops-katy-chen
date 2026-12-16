@@ -45,3 +45,29 @@ def get_gateway_token(workspace: WorkspaceClient) -> str:
         pass
 
     return workspace.tokens.create(lifetime_seconds=1200).token_value
+
+
+def get_app_token(workspace: WorkspaceClient, app_oauth_client_id: str) -> str:
+    """Exchange the caller's token for an OAuth token scoped to one Databricks App.
+
+    Apps accept only OAuth tokens issued for them (`app.oauth2_app_client_id` is the audience). The
+    caller needs CAN_USE on the App. The token is a secret: never print it.
+    """
+    caller_token = workspace.config.authenticate()["Authorization"].removeprefix("Bearer ")
+    payload = urllib.parse.urlencode(
+        {
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token": caller_token,
+            "subject_token_type": "urn:databricks:params:oauth:token-type:personal-access-token",
+            "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "scope": "all-apis",
+            "audience": app_oauth_client_id,
+        }
+    ).encode()
+    request = urllib.request.Request(
+        f"{workspace.config.host.rstrip('/')}/oidc/v1/token",
+        data=payload,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())["access_token"]

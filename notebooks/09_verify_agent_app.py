@@ -24,6 +24,7 @@ from databricks.sdk.service.apps import ApplicationState
 from loguru import logger
 from openai import OpenAI
 
+from recipe_curator.auth import get_app_token
 from recipe_curator.config import load_config
 
 dbutils.widgets.text("env", "dev")
@@ -74,21 +75,7 @@ logger.info(f"Genie space '{space.title}' ({expected_space_id}) reads {expected_
 
 # COMMAND ----------
 
-notebook_token = w.config.authenticate()["Authorization"].removeprefix("Bearer ")
-token_response = requests.post(
-    f"{w.config.host}/oidc/v1/token",
-    data={
-        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
-        "subject_token": notebook_token,
-        "subject_token_type": "urn:databricks:params:oauth:token-type:personal-access-token",
-        "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
-        "scope": "all-apis",
-        "audience": app.oauth2_app_client_id,
-    },
-    timeout=30,
-)
-token_response.raise_for_status()
-app_token = token_response.json()["access_token"]
+app_token = get_app_token(w, app.oauth2_app_client_id)
 
 reported = requests.get(f"{app.url}/agent/config", headers={"Authorization": f"Bearer {app_token}"}, timeout=60)
 reported.raise_for_status()

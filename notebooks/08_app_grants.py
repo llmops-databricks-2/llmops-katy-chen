@@ -8,7 +8,8 @@
 # MAGIC
 # MAGIC | Principal | Gets | Why |
 # MAGIC |---|---|---|
-# MAGIC | App SPN (created with the App) | `READ_SECRET` on `databricks_client_id` and `databricks_client_secret`, `USE CATALOG`, `USE SCHEMA` | Read the runtime SPN's credentials at startup. Nothing else. |
+# MAGIC | App SPN (created with the App) | `READ_SECRET` on `databricks_client_id` and `databricks_client_secret`, `USE CATALOG`, `USE SCHEMA` | Read the runtime SPN's credentials at startup. |
+# MAGIC | App SPN | `SELECT, MODIFY` on `app_otel_logs`, `app_otel_metrics`, `app_otel_spans` | The platform exports App telemetry as the App SPN. |
 # MAGIC | Runtime SPN (acting identity) | `SELECT, MODIFY` on the `llmops_otel_*` trace tables, `SELECT` on the trace views, `CAN_EDIT` on the experiment | Write the App's traces. |
 # MAGIC | Runtime SPN | `CAN_RUN` on this target's Genie space | Each target deploys its own space, owned by the deployer. |
 # MAGIC
@@ -27,6 +28,7 @@ from mlflow.entities.trace_location import UnityCatalog
 from recipe_curator.app_permissions import (
     CLIENT_ID_KEY,
     grant_app_secret_access,
+    grant_app_telemetry_access,
     grant_runtime_genie_access,
     grant_runtime_trace_access,
     read_uc_secret,
@@ -57,6 +59,19 @@ logger.info(f"env={env} app={app.name} app SPN={app.service_principal_client_id}
 if not app.service_principal_client_id:
     raise RuntimeError(f"App {app_name} has no service principal yet")
 grant_app_secret_access(w, cfg.catalog, cfg.schema, app.service_principal_client_id)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## App SPN: its telemetry tables
+# MAGIC
+# MAGIC The App exports logs and HTTP metrics (`telemetry_export_destinations` in
+# MAGIC `resources/agent_app.yml`) as the App SPN, which needs `SELECT, MODIFY` on the `app_otel_*` tables.
+
+# COMMAND ----------
+
+telemetry_tables = grant_app_telemetry_access(w, cfg.catalog, cfg.schema, app.service_principal_client_id)
+logger.info(f"App SPN: telemetry access on {telemetry_tables}")
 
 # COMMAND ----------
 

@@ -28,6 +28,7 @@ from mlflow.types.responses import ResponsesAgentRequest, ResponsesAgentResponse
 from recipe_curator.agent import RecipeAgent, get_agent_version
 from recipe_curator.app_permissions import CLIENT_ID_KEY, CLIENT_SECRET_KEY, read_uc_secret
 from recipe_curator.config import ProjectConfig, load_config
+from recipe_curator.http_metrics import setup_http_metrics
 
 ENV_VAR = "RECIPE_CURATOR_ENV"
 GENIE_SPACE_VAR = "GENIE_SPACE_ID"
@@ -49,6 +50,8 @@ class AppRuntime:
 
 server = AgentServer(agent_type="ResponsesAgent")
 app = server.app
+# Request-duration histogram to app_otel_metrics; a no-op without App telemetry (lecture 6).
+setup_http_metrics(app)
 
 _cfg: ProjectConfig | None = None
 _runtime: AppRuntime | None = None

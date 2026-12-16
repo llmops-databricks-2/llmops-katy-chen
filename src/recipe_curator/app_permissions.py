@@ -2,7 +2,8 @@
 
 * The **App SPN** is created by Databricks with the App. It only needs to *read the runtime
   SPN's credentials*: READ_SECRET on the two UC secrets plus USE CATALOG / USE SCHEMA to reach
-  them. It gets no data access.
+  them. Its only table access is writing its own telemetry tables (`app_otel_*`), because the
+  platform exports App logs and metrics as the App SPN.
 * The **runtime (acting) SPN** is the course-provisioned SPN whose client id and secret live in
   those UC secrets. The App switches to it at startup, so every LLM, Genie, Lakebase and MLflow
   call runs as this SPN. It needs explicit access to the UC trace tables and the experiment,
@@ -50,6 +51,26 @@ def grant_app_secret_access(w: WorkspaceClient, catalog: str, schema: str, app_s
     grant(w, "schema", f"{catalog}.{schema}", app_spn_client_id, ["USE_SCHEMA"])
     for key in CREDENTIAL_SECRET_KEYS:
         grant(w, "secret", f"{catalog}.{schema}.{key}", app_spn_client_id, ["READ_SECRET"])
+
+
+APP_TELEMETRY_TABLES = ("app_otel_logs", "app_otel_metrics", "app_otel_spans")
+
+
+def grant_app_telemetry_access(w: WorkspaceClient, catalog: str, schema: str, app_spn_client_id: str) -> list[str]:
+    """Let the App SPN write its telemetry tables (the platform exports as the App's identity).
+
+    Returns the tables granted; a table not created yet is skipped with a warning, and the next
+    deploy's grants run covers it.
+    """
+    existing = {t.name for t in w.tables.list(catalog_name=catalog, schema_name=schema)}
+    granted = []
+    for name in APP_TELEMETRY_TABLES:
+        if name not in existing:
+            logger.warning(f"{catalog}.{schema}.{name} does not exist yet: skipped")
+            continue
+        grant(w, "table", f"{catalog}.{schema}.{name}", app_spn_client_id, ["SELECT", "MODIFY"])
+        granted.append(name)
+    return granted
 
 
 def grant_runtime_trace_access(

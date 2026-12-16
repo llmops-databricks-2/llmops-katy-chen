@@ -28,6 +28,19 @@ resources:
             value: ${var.git_sha}
           - name: MLFLOW_TRACKING_URI
             value: databricks
+          # App telemetry (below) sets OTEL_EXPORTER_OTLP_ENDPOINT, and MLflow would then send the
+          # agent's traces to that collector *instead of* the experiment's llmops_otel_* tables that
+          # monitoring reads. Keep MLflow traces in the experiment; only app metrics/logs go to OTLP.
+          - name: MLFLOW_ENABLE_OTLP_EXPORTER
+            value: "false"
+      # App telemetry (lecture 6), separate from the MLflow trace location: platform and stdout logs,
+      # and the app.http.request.duration histogram (recipe_curator.http_metrics). The tables are
+      # created on deploy; 08_app_grants gives the App SPN SELECT, MODIFY on them.
+      telemetry_export_destinations:
+        - unity_catalog:
+            logs_table: ${var.catalog}.${var.schema}.app_otel_logs
+            metrics_table: ${var.catalog}.${var.schema}.app_otel_metrics
+            traces_table: ${var.catalog}.${var.schema}.app_otel_spans
 
   jobs:
     # Grants for the App SPN (the two credential secrets) and the runtime SPN (traces, Genie).

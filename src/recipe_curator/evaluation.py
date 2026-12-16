@@ -11,6 +11,18 @@
 question?") and it is kept next to the others to show which wrong answers it lets through.
 Case-specific scorers return None for a case without the expectation they need; MLflow records
 nothing for that case instead of a pass.
+
+Production traces have no expectations, so lecture 6 monitors them with a second set:
+
+| Scorer | Tier | Reads | Passes when |
+|---|---|---|---|
+| `word_count_check` | 1 · code, every trace | outputs | the answer has between 5 and 300 words |
+| `durations_from_tools` | 1 · code, every trace | trace | every time the answer states came out of a tool, not the model's arithmetic |
+| `answers_the_question` | 2 · LLM guideline, sample | inputs, outputs | the answer addresses what the user asked |
+| `names_specific_recipes` | 2 · LLM guideline, sample | inputs, outputs | a recommendation names recipes, or says plainly that none matched |
+
+`word_count_check` doubles as the "already evaluated" marker: `11_monitor_traces.py` selects traces
+without it.
 """
 
 import re
@@ -19,6 +31,7 @@ from typing import Any
 from mlflow.entities import Feedback, SpanType, Trace
 from mlflow.genai import scorer
 from mlflow.genai.judges import make_judge
+from mlflow.genai.scorers import Guidelines
 
 # Unit -> (minutes, rank). Rank orders units so "2 hrs 15 mins" joins into one duration
 # but "15 mins, 50 mins" stays two.
@@ -159,3 +172,102 @@ def make_recipe_judge(model: str) -> Any:  # noqa: ANN401 - make_judge returns a
         model=model,
         feedback_value_type=bool,
     )
+
+
+# --- Production monitoring (lecture 6) -------------------------------------------------------------
+
+MIN_WORDS = 5
+MAX_WORDS = 300
+_NUMBER = re.compile(r"\b\d+(?:\.\d+)?\b")
+
+
+def final_answer(outputs: Any) -> str:  # noqa: ANN401
+    """Text of the last assistant message in an agent output.
+
+    A production trace's outputs are a whole ResponsesAgentResponse, whose `output` list also holds
+    the tool calls and tool results; only the final message is the answer the user read.
+    """
+    items = outputs.get("output") if isinstance(outputs, dict) else outputs
+    if isinstance(items, list):
+        messages = [i for i in items if isinstance(i, dict) and i.get("type") == "message"]
+        if messages:
+            return output_text(messages[-1])
+        if any(isinstance(i, dict) and "type" in i for i in items):
+            return ""  # Responses items but no message: no answer
+    return output_text(outputs)
+
+
+def trace_answer(trace: Trace) -> str:
+    """Return the final answer of a traced request (the root span's outputs)."""
+    return final_answer(trace.data.response)
+
+
+@scorer
+def word_count_check(outputs: Any) -> Feedback:  # noqa: ANN401
+    """Tier 1: the answer is neither empty nor a wall of text."""
+    words = len(final_answer(outputs).split())
+    passed = MIN_WORDS <= words <= MAX_WORDS
+    return Feedback(value=passed, rationale=f"{words} words; expected {MIN_WORDS}-{MAX_WORDS}.")
+
+
+def tool_minutes(trace: Trace) -> set[int]:
+    """Every number of minutes a TOOL span returned.
+
+    search_recipes returns text times ("1 hrs 15 mins") and get_recipe_cooking_time returns integer
+    minutes (`"total_minutes": 135`), so both parsed durations and bare numbers count.
+    """
+    minutes: set[int] = set()
+    for span in trace.search_spans(span_type=SpanType.TOOL):
+        text = str(span.outputs or "")
+        minutes.update(parse_durations(text))
+        minutes.update(round(float(n)) for n in _NUMBER.findall(text))
+    return minutes
+
+
+@scorer
+def durations_from_tools(trace: Trace) -> Feedback | None:
+    """Tier 1: each duration in the answer appears in some tool output.
+
+    Catches the failure the eval set found offline (prep + cook added up instead of the table's
+    total, or an estimate for a recipe without times) on live traffic, with no ground truth: a time
+    the model computed or invented is not in any tool output. Returns None when the answer states
+    no time. A tool number that happens to equal the stated time lets an error through, so this is a
+    screen, not proof.
+    """
+    stated = parse_durations(trace_answer(trace))
+    if not stated:
+        return None
+    from_tools = tool_minutes(trace)
+    unsupported = [d for d in stated if d not in from_tools]
+    rationale = f"Durations stated (min): {stated}." + (
+        f" Not in any tool output: {unsupported}." if unsupported else " All appear in tool outputs."
+    )
+    return Feedback(value=not unsupported, rationale=rationale)
+
+
+def make_production_judges(model: str) -> list[Guidelines]:
+    """Return the two tier-2 guideline judges, using model (e.g. 'databricks:/<endpoint>')."""
+    return [
+        Guidelines(
+            name="answers_the_question",
+            guidelines=[
+                "The response addresses the question in the user's last message. It does not answer a "
+                "different question or only describe what it would do.",
+            ],
+            model=model,
+        ),
+        Guidelines(
+            name="names_specific_recipes",
+            guidelines=[
+                "If the user asks for a recipe suggestion or recommendation, the response names at least "
+                "one specific recipe by its name, or states plainly that no matching recipe was found. "
+                "Generic cooking advice without a recipe name does not satisfy this.",
+                "If the user does not ask for a suggestion, this guideline is satisfied.",
+            ],
+            model=model,
+        ),
+    ]
+
+
+# Names of the scorers whose feedback the monitoring view (12_monitoring_view.py) reads.
+PRODUCTION_SCORERS = ["word_count_check", "durations_from_tools", "answers_the_question", "names_specific_recipes"]
